@@ -6,15 +6,14 @@
  * 改进输出缓冲机制，解决闪屏问题，多线程优化
  */
 
-#include <conio.h> 	// usleep() getch() stdio.h ……
-#include <string.h>	// 字符串处理
-#include <stdlib.h>	// rand()
-#include <stdbool.h>   // bool类型
-#include <signal.h>	// signal()定时器信号函数
-#include <sys/time.h>  // 定时器struct itimerval, setitimer()
+#include <string.h>
+#include <fcntl.h>
+#include <conio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <time.h>
-#include <pthread.h>   //多线程
-
+#include <unistd.h>
 
 #define H 21
 #define W 16
@@ -31,21 +30,15 @@ typedef struct
 } TETRIS;
 TETRIS tet[8] = { };			// 方块结构体
 
-TETRIS GetTetris();				// 随机获取一组方块
-void initmap();					// 初始化地图数据(缓冲画面)
-void drawmap();					// 绘制地图 (打印画面)
-void refresh_map(int );				// 刷新一帧画面
-void* event(void *);			// 按键事件监听，独立线程
-bool can_drop(TETRIS );		// 判断方块能否下落(是否触底)
-void drop(int delay);			// 下落一格，触底延时锁定
-void create_timer(int );		// 创建下落定时器
-void set_timer(int );			// 设置定时器间隔时间
-void timer_move(int );			// 定时执行的下降函数
-TETRIS rotate(TETRIS, bool );		// 旋转方块
-void judge();					// 判断消除行得分
-void loading();					// 载入游戏
-void gameover();				// 游戏结束
-void game_exit();
+TETRIS GetTetris(void);
+void initmap(void);
+void drawmap(void);
+static void refresh_map(void);
+static void play(void);
+void loading(void);
+void gameover(void);
+void game_exit(void);
+TETRIS rotate(TETRIS piece, bool clockwise);
 
 const char str0[3][7][16] = 
 { "经", "典", "俄", "罗", "斯", "方", "块", "##", "##", "##", "##", "##", "##", "##" };
@@ -82,57 +75,29 @@ enum	// DIRECTION
 	DIRECT = ' ',
 };
 
-/* int pau 暂停flag 用于控制子线程 pau=-1
-   暂停按键监听(将监听交给主线程) 暂停界面刷新 pau=0
-   按键暂停 保持监听 pau=1 按键继续 */
-int pau = 1;
-int pau0 = 1;
-
-
-
-/*
- * bool k 下降flag 用于确定下降和锁定 
- * k=0 下面没有方块阻挡可以下落 
- * k=1 下面有方块阻挡应当锁定 
- */
-bool k = 0;
-
 int t_sum[8];			// 方块数统计
 int line_sum[5] = { };	// 消行数统计
 
 int score_top = 0;			// 最高分
 int score = 0;			// 分数
-int map[H + 1][W + 1] = { };	// 地图数组
+static int board[H + 1][W + 1];  // 只保存已锁定的格子
+static int map[H + 1][W + 1];    // 当前显示帧
 int t = T0;			// 步时 (下落速度)
 int lv = 0, lv0 = 0;	// 等级
 int history[4] = { };	// 历史方块记录
 
 const char *filename = "sample.dat";	// 分值记录文件
-//int sl = 50000;
-pthread_mutex_t mut = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-
-
-char *printStr;
-// 主函数
 int main(void)
 {
+	setbuf(stdin, NULL);
 	loading();
-	while (1)
-	{
-		
-		if (pau > 0)
-		{
-			drop(0);
-			refresh_map(t);
-		}
-	}
+	play();
+	return 0;
 }
 
 /* 设置级别 */
 void setlv()
 {
-	setbuf(stdin, NULL);
 	printf("\e[5;20H\e[37m'5'键开始游戏\n");
 	printf("\e[6;20H\e[37m'1'键设置级别\n");
 	printf("\e[7;20H\e[37m'2'键设置样式\n");
@@ -169,7 +134,7 @@ void setlv()
 			clrscr();
 			drawmap();
 			setlv();
-			break;
+			return;
 		}
 		else if (k == '5')
 			break;
@@ -179,7 +144,6 @@ void setlv()
 	}
 	lv = lv0;
 	t = lv > 15 ? T0 / (lv * 1.2) : T0 - lv * 50000;
-	setbuf(stdin, NULL);
 	while (kbhit())
 		getch();
 }
@@ -211,70 +175,52 @@ void loading()
 		score_top = atoi(readline);
 		fclose(fp);
 	}
-	else
-	{
-		fopen(filename, "w");
-	}
-	printf("\e[?25l");			// 隐藏光标
-	printStr = (char *)malloc(10000);
+	printf("\e[?25l");
 	srand(time(NULL));			// 初始化伪随机数生成器 
 	for (int i = 0; i < 8; i++)
 		tet[i] = GetTetris();
 	memcpy(str, str0[0], sizeof(str));
-	refresh_map(0);
+	refresh_map();
 	help();
 	setlv();
-	refresh_map(0);
-	pthread_t pid1, pid2;
-	pthread_create(&pid1,NULL, event, NULL);
-//	create_timer(t);
+	refresh_map();
 }
 
-static struct timeval tv = {};
-void refresh_map(int t)
+static void refresh_map(void)
 {
-	tv.tv_sec = 0; 
-	tv.tv_usec = t;
-	
 	initmap();
-	
-	pthread_mutex_lock(&mut);
 	drawmap();
-	pthread_mutex_unlock(&mut);
-	select(0, NULL, NULL, NULL, &tv);
 }
 
-/* 创建/关闭定时器 */
-void timer_move(int t)
+// 所有碰撞检测先验证边界，空槽由 x == 0 标记。
+static bool cell_free(int x, int y)
 {
-	if (pau > 0)
-	{
-		drop(0);
-		refresh_map(1000);
-	}
+	return x > W0 && x < W && y > 0 && y < H && board[y][x] == 0;
 }
 
-void create_timer(int t)
+static bool fits(const TETRIS *piece, int dx, int dy)
 {
-
-	signal(SIGALRM, timer_move);
-	struct itimerval tick = { };
-	tick.it_value.tv_usec = t;
-	tick.it_interval.tv_usec = t;
-	setitimer(ITIMER_REAL, &tick, NULL);
+	for (int i = 0; i < T_SIZE; ++i)
+		for (int j = 0; j < T_SIZE; ++j)
+			if (piece->x[i][j] && !cell_free(piece->x[i][j] + dx, piece->y[i][j] + dy))
+				return false;
+	return true;
 }
 
-void set_timer(int t)
+static void translate(TETRIS *piece, int dx, int dy)
 {
-	struct itimerval tick = { };
-	tick.it_value.tv_usec = t;
-	tick.it_interval.tv_usec = t;
-	setitimer(ITIMER_REAL, &tick, NULL);
+	for (int i = 0; i < T_SIZE; ++i)
+		for (int j = 0; j < T_SIZE; ++j)
+			if (piece->x[i][j]) {
+				piece->x[i][j] += dx;
+				piece->y[i][j] += dy;
+			}
 }
 
 // 初始化地图
 void initmap(void)
 {
+	memcpy(map, board, sizeof(map));
 	for (int i = 0;i <= H; ++i)	// 定义地图
 	{
 		for (int j = 0; j <= W; ++j)
@@ -287,13 +233,13 @@ void initmap(void)
 				map[i][j] = 2;
 			else if (j == W0 - 1)
 				map[i][j] = -7;
-			else if (map[i][j] < W0 - 1)
-				map[i][j] = 0;
 		}
 	}
 	map[H][4] = map[0][W0 - 1] = -8;
 	map[0][W] = map[H][W] = map[0][W0] = map[H][W0] = -2;
-	TETRIS tet1=tet[0],tet0=tet[0];
+	int ghost_drop = 0;
+	while (fits(&tet[0], 0, ghost_drop + 1))
+		++ghost_drop;
 	
 	for (int i = 0; i < T_SIZE; i++)
 	{
@@ -301,7 +247,11 @@ void initmap(void)
 		{
 			if (tet[0].y[i][j] != 0 && tet[0].x[i][j] != 0)
 			{
-				map[tet[0].y[i][j]][tet[0].x[i][j]] = 1;
+				int x = tet[0].x[i][j], y = tet[0].y[i][j];
+				if (map[y + ghost_drop][x] == 0)
+					map[y + ghost_drop][x] = -1;
+				if (board[y][x] == 0)
+					map[y][x] = 1;
 				map[H][tet[0].x[i][j]] = 11;
 			}
 			for (int k = 1; k < 5; k++)
@@ -313,52 +263,18 @@ void initmap(void)
 			}
 		}
 	}
-	while(1)
-	{
-		for (int i = 0; i < T_SIZE; i++)
-		{
-			for (int j = 0; j < T_SIZE; j++)
-			{
-				if (map[tet0.y[i][j]][tet0.x[i][j]] > 3)
-				{
-					goto _flag_;
-				}
-			}
-		}
-		
-		tet1=tet0;
-		for (int i = 0; i < T_SIZE; i++)
-		{
-			for (int j = 0; j < T_SIZE; j++)
-			{
-				if (tet0.y[i][j] != 0 && tet0.x[i][j] != 0)
-				tet0.y[i][j]++;				
-			}
-		}
-	}
-	
-	_flag_:
-	for (int i = 0; i < T_SIZE; i++)
-	{
-		for (int j = 0; j < T_SIZE; j++)
-		{
-			if (tet1.y[i][j] != 0 && tet1.x[i][j] != 0 &&  map[tet1.y[i][j]][tet1.x[i][j]]!=1)
-				map[tet1.y[i][j]][tet1.x[i][j]] = -1;			
-		}
-	}
-
 }
 
 // 获取随机方块
 TETRIS GetTetris()
 {
 	TETRIS a={};
-	int k = (double)rand() / RAND_MAX * 7;
+	int k = rand() % 7;
 	for (int i = 0; i < 4; i++)
 	{
 		if (k != history[0] && k != history[1] && k != history[2] && k != history[3])
 			break;
-		k = (double)rand() / RAND_MAX * 7;
+		k = rand() % 7;
 	}
 	history[0] = history[1];
 	history[1] = history[2];
@@ -381,16 +297,15 @@ TETRIS GetTetris()
 /* 判定消除和得分 */
 void judge(int high)
 {
-	pau = -1;
 	bool line[4] = { };
 	int sum = 0;
 	/* 判断消行 */
-	for (int i = high, k = 0; i > high - 4; i--)
+	for (int i = high, k = 0; i > high - 4 && i >= 1; i--)
 	{
 		line[k++] = true;
 		for (int j = W0 + 1; j < W; j++)
 		{
-			if (map[i][j] < 4)
+			if (board[i][j] == 0)
 			{
 				line[k - 1] = false;
 				break;
@@ -400,6 +315,7 @@ void judge(int high)
 	/* 实现动态消行 */
 	if (line[0] || line[1] || line[2] || line[3])
 	{
+		initmap();
 		for (int j = 0; j < 5; j++)
 		{
 			for (int i = 0; i < 4; i++)
@@ -415,17 +331,18 @@ void judge(int high)
 		}
 	}
 	
-	for (int i = high - 3, k = 3; i <= high; ++i)
+	for (int i = high > 3 ? high - 3 : 1; i <= high; ++i)
 	{
-		if (line[k--])
+		if (line[high - i])
 		{
 			for (int j = i; j > 1; --j)
 			{
 				for (int i = W0 + 1; i < W; ++i)
 				{
-					map[j][i] = map[j - 1][i];
+					board[j][i] = board[j - 1][i];
 				}
 			}
+			memset(board[1], 0, sizeof(board[1]));
 			sum++;
 		}
 	}
@@ -462,243 +379,102 @@ void judge(int high)
 		char str[256];
 		sprintf(str, "%d", score_top);
 		if ((fp = fopen(filename, "w")) != NULL)	// 打开文件
+		{
 			fputs(str, fp);
-		fclose(fp);
+			fclose(fp);
+		}
 	}
-	pau = 1;
 }
 
-/*
- * 判断方块下方是否有障碍物(即能否下降)
- * 参数: 要判断的方块对象(结构体)
- * 返回值: true:有障碍; false:无障碍
- *
- */
-bool can_drop(TETRIS tet)
+// 一次锁定只结算当前块。消行后再判断新块的出生位置。
+static bool lock_and_spawn(void)
 {
-	for (int i = 0; i < T_SIZE; i++)
-	{
-		for (int j = 0; j < T_SIZE; j++)
-		{
-			if (map[tet.y[i][j] + 1][tet.x[i][j]] >= 3 )
-			{
-				return true;
+	int high = 0;
+	for (int i = 0; i < T_SIZE; ++i)
+		for (int j = 0; j < T_SIZE; ++j) {
+			int x = tet[0].x[i][j], y = tet[0].y[i][j];
+			if (x) {
+				board[y][x] = tet[0].type + 4;
+				if (y > high) high = y;
 			}
 		}
-	}
-	return false;
+	score += high / 2;
+	judge(high);
+	t_sum[tet[0].type]++;
+	t_sum[7]++;
+	memmove(tet, tet + 1, sizeof(tet) - sizeof(tet[0]));
+	tet[7] = GetTetris();
+	return fits(&tet[0], 0, 0);
 }
 
-// 方块平移
-void horizontal_move(int direction)
+static int64_t now_us(void)
 {
-	int flag = false;
-	for (int i = 0; i < T_SIZE; i++)
-	{
-		for (int j = 0; j < T_SIZE; j++)
-		{
-			if (tet[0].x[i][j]
-				&& (map[tet[0].y[i][j]][tet[0].x[i][j] + direction] == 2
-					|| map[tet[0].y[i][j]][tet[0].x[i][j] + direction] > 3
-					|| map[tet[0].y[i][j]][tet[0].x[i][j] + direction] < -1))
-			{
-				flag = false;
-				return;
-			}
-			else
-			{
-				flag = true;
-			}
-		}
-	}
-	if (flag)
-	{
-		for (int i = 0; i < T_SIZE; i++)
-		{
-			for (int j = 0; j < T_SIZE; j++)
-			{
-				if (tet[0].y[i][j] != 0 && tet[0].x[i][j] != 0)
-					tet[0].x[i][j] += direction;
-			}
-		}
-	}
-	 k = can_drop(tet[0]);
-//		return;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
-
-// 按键事件
-void* event(void * ptr)
+static int step_delay(void)
 {
-	while (true)
-	{
-		
-		pthread_mutex_lock(&mut);
-		while (!pau0)
-		{
-			pthread_cond_wait(&cond, &mut);
-		}
-		pthread_mutex_unlock(&mut);
-		
-		while (kbhit()) 	// 判断输入，有则循环
-		{
-			int key = getch();// 获取按键
-			switch (key)
-			{
-			case 'C':
-			case RIGHT:
-			case 'd':
-				if (pau > 0)
-					horizontal_move(1);
-				break;
-			case 'D':
-			case 'a':
-			case LEFT:
-				if (pau > 0)
-					horizontal_move(-1);
-				break;
-			case 'A':
-			case UP:
-			case 'w':
-				if (pau > 0)
-				{
-					tet[0] = rotate(tet[0],0);
-					k = can_drop(tet[0]);
-				}
-				break;
-			case '1':
-				if (pau > 0)
-				{
-					tet[0] = rotate(tet[0],1);
-					k = can_drop(tet[0]);
-				}
-				break;
-			case 'B':
-			case 's':
-			case DOWN:
-				if (pau > 0)
-				{
-					pau=0;
-					drop(0);
-					pau=1;
-				}
-				break;
-			case DIRECT:
-			case 10:
-				if (pau > 0)
-				{
-					
-					pau = 0;
-					usleep(5000);
-					pthread_mutex_lock(&mut);
-					while (!k)
-						drop(0);
-							
-					pthread_mutex_unlock(&mut);
-					refresh_map(0);
-					setbuf(stdin, NULL);
-					while (kbhit())
-						getch();
-					drop(0);
-					pau = 1;
-				}
-				break;
-			case PAUSE:
-			case 'p':
-				pau = -pau;
-				if (pau < 0)
-				{
-					puts("\e[5;23H休息一下!");
-					puts("\e[6;22H'0'继续游戏");
-					puts("\e[7;22H'1'回主菜单");
-					help();
-				}
-				break;
-/*
-			case '1':
-				if (pau < 0)
-				{
-
-					for (int i = 0; i < 5; i++)
-						tet[i] = GetTetris();
-					for (int i = 0; i < 8; i++)
-						t_sum[i] = 0;
-					for (int i = 1; i < H; i++)
-					{
-						for (int j = 1; j < W; j++)
-						{
-							map[i][j] = 0;
-						}
-					}
-					refresh_map(1000);
-					setlv();
-			//		set_timer(t);
-					pau = true;
-				}
-				break;*/
-			}
-			
-			if (pau > 0) refresh_map(0);
-			while (kbhit()) getch();
-		}
-	
-	}
-	return NULL;
+	return fits(&tet[0], 0, 1) ? t : LOCK_DELAY;
 }
 
-// 方块下落
-void drop(int temp) //形参是定时器需要，实际无用
+static void settle(void)
 {
-	if (!k)
-	{
-	//	k = can_drop(tet[0]);
-		for (int i = 0; i < T_SIZE; i++)
-		{
-			for (int j = 0; j < T_SIZE; j++)
-			{
-				if (map[tet[0].y[i][j]][tet[0].x[i][j]] < 2)
-					tet[0].y[i][j]++;
-			}
-		}
-		k = can_drop(tet[0]);
-		return;
-	}
-	/* 锁定延时 */
-	if (pau&&LOCK_DELAY>t)
-	{
-		struct timeval tv1={tv1.tv_sec = 0,tv1.tv_usec = LOCK_DELAY}; 
-		select(0, NULL, NULL, NULL, &tv1);
-	}
-	if (!k) return; 	// 通过按键监听线程获取动态k值
-
-	int high;
-	for (int i = 0; i < T_SIZE; i++)
-	{
-		for (int j = 0; j < T_SIZE; j++)
-		{
-			if (tet[0].y[i][j] != 0 && tet[0].x[i][j] != 0)
-			{
-				map[tet[0].y[i][j]][tet[0].x[i][j]] = tet[0].type + 4;
-				high = tet[0].y[i][j];
-			}
-		}
-	}
-	if (map[2][8] > 3 || map[2][9] > 3)
-	{
+	if (!lock_and_spawn())
 		gameover();
-	}
-	else
-	{
-		score += high / 2;
-		judge(high);
-		t_sum[tet[0].type]++;
-		t_sum[7]++;
-		for (int i = 0; i < 7; i++)
-			tet[i] = tet[i + 1];
-		tet[7] = GetTetris();
-		k = can_drop(tet[1]);
-	}
+}
 
+static void play(void)
+{
+	int64_t deadline = now_us() + step_delay();
+	for (;;) {
+		int64_t remaining = deadline - now_us();
+		if (remaining <= 0) {
+			if (fits(&tet[0], 0, 1))
+				translate(&tet[0], 0, 1);
+			else
+				settle();
+			deadline = now_us() + step_delay();
+		} else if (kbhit()) {
+			int key = getch();
+			bool airborne = fits(&tet[0], 0, 1);
+			switch (key) {
+			case 'D': case 'a': case LEFT:
+				if (fits(&tet[0], -1, 0)) translate(&tet[0], -1, 0);
+				break;
+			case 'C': case 'd': case RIGHT:
+				if (fits(&tet[0], 1, 0)) translate(&tet[0], 1, 0);
+				break;
+			case 'A': case 'w': case UP: case '1':
+				tet[0] = rotate(tet[0], key == '1');
+				break;
+			case 'B': case 's': case DOWN:
+				if (airborne) translate(&tet[0], 0, 1);
+				break;
+			case DIRECT: case '\n':
+				while (fits(&tet[0], 0, 1)) translate(&tet[0], 0, 1);
+				settle();
+				deadline = now_us() + step_delay();
+				break;
+			case PAUSE: case 'p':
+				puts("\e[5;23H休息一下!");
+				puts("\e[6;22H'0'继续游戏");
+				help();
+				do { key = getch(); } while (key != PAUSE && key != 'p');
+				deadline = now_us() + remaining;
+				break;
+			default:
+				continue;
+			}
+			if (airborne != fits(&tet[0], 0, 1))
+				deadline = now_us() + step_delay();
+		} else {
+			usleep(remaining < 10000 ? remaining : 10000);
+			continue;
+		}
+		refresh_map();
+	}
 }
 
 // 绘制游戏图像并刷新
@@ -783,49 +559,23 @@ void drawmap()
 // 游戏结束
 void gameover()
 {
-	pau = false;
-	usleep(5000);
-	refresh_map(1000);
+	refresh_map();
 	printf("\e[2;18H\e[47;30m游戏结束,回车继续\e[40;37m \n");
-	score = lv0 = k = line_sum[0] = line_sum[1] = line_sum[2] = line_sum[3] = 0;
-	getchar();
-	usleep(1000);
-	srand(time(NULL));
-	for (int i = 0; i < 5; i++)
+	while (getch() != '\n') {}
+	memset(board, 0, sizeof(board));
+	memset(t_sum, 0, sizeof(t_sum));
+	memset(line_sum, 0, sizeof(line_sum));
+	score = lv0 = 0;
+	for (int i = 0; i < 8; ++i)
 		tet[i] = GetTetris();
-	for (int i = 0; i < 8; i++)
-		t_sum[i] = 0;
-	for (int i = 1; i < H; i++)
-	{
-		for (int j = 1; j < W; j++)
-		{
-			map[i][j] = 0;
-		}
-	}
-	/* 清除键盘缓冲区 */
-	setbuf(stdin, NULL);
-	while (kbhit())
-		getch();
-	refresh_map(1000);
-	
-	pthread_mutex_lock(&mut);
-	pau0=0;
-	pthread_mutex_unlock(&mut);
+	refresh_map();
 	setlv();
-	
-	pthread_mutex_lock(&mut);
-	pau0=1;
-	pthread_cond_signal(&cond);
-	pthread_mutex_unlock(&mut);
-	pau = true;
 }
 
 void game_exit()
 {
 	clrscr();
 	puts("感谢使用\nQAIU作品\nQQ736226400");
-	free(printStr);
-	printStr=NULL;
 	usleep(1000*3000);
 	exit(0);	
 }
@@ -841,7 +591,7 @@ bool do_rotate(int arr_x[4][4], int arr_y[4][4], int size, bool k)
 			{
 				temp_y[i][j] = k ? arr_y[j][size - 1 - i] - j + i : arr_y[size - 1 - j][i] - size + j + i + 1;
 				temp_x[i][j] = k ? arr_x[j][size - 1 - i] + 1 + i + j - size : arr_x[size - 1 - j][i] - i + j;
-				if (map[temp_y[i][j]][temp_x[i][j]] > 1) flag=1;
+				if (!cell_free(temp_x[i][j], temp_y[i][j])) flag=1;
 			}
 		}
 	}
@@ -857,7 +607,7 @@ bool do_rotate(int arr_x[4][4], int arr_y[4][4], int size, bool k)
 TETRIS rotate(TETRIS t,bool clockwise)
 {
 	if (t.type==2)
-	return t;
+		return t;
 	do_rotate(t.x,t.y,t.type==1?4:3,clockwise);
 	return t;
 }
