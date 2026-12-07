@@ -7,6 +7,7 @@
 github: https://github.com/qaiu/c4droid-code  
 gitee镜像: https://gitee.com/QAIU/c4droid-code  
 C4droid下载链接 https://blog.qaiu.top/archives/c4droid  
+**C4droid 优化版下载** 请前往 [GitHub Releases](https://github.com/qaiu/c4droid-code/releases)，在 [C4droid 8 ARM64 终端优化测试版](https://github.com/qaiu/c4droid-code/releases/tag/terminal-grid-fix-1) 的 Assets 中下载 APK 或含 SDL 插件的 ZIP。  
 QQ群1：1026766509  
 QQ群2：172725648  
 QQ：0X2BE1EC60  
